@@ -5,7 +5,8 @@ import joblib
 import matplotlib.pyplot as plt
 import tensorflow as tf
 
-WINDOW = 48  # จำนวนชั่วโมงย้อนหลังที่โมเดลต้องใช้
+WINDOW = 48   # จำนวนชั่วโมงย้อนหลังที่โมเดลต้องใช้
+STEPS = 24    # จำนวนชั่วโมงที่พยากรณ์ล่วงหน้า (แท็บที่ 2)
 
 st.set_page_config(page_title="Energy Forecast", page_icon="⚡", layout="wide")
 
@@ -28,68 +29,165 @@ model, scaler = load_artifacts()
 data = load_data()
 power = data["Global_active_power"]
 
-st.title("⚡ ระบบพยากรณ์การใช้พลังงานไฟฟ้าในครัวเรือน")
-st.caption("โมเดล LSTM 2 ชั้น | ใช้ข้อมูลย้อนหลัง 48 ชั่วโมง เพื่อพยากรณ์การใช้ไฟชั่วโมงถัดไป")
-
-st.subheader("🔮 พยากรณ์ชั่วโมงถัดไป")
-st.write("เลือกวันและเวลาที่ต้องการพยากรณ์ ระบบจะนำการใช้ไฟ 48 ชั่วโมงก่อนหน้ามาให้โมเดลทำนาย")
-
 # ค่าเริ่มต้น: ช่วงข้อมูลทดสอบ (Test Set) ที่โมเดลไม่เคยเห็นตอนฝึก
 test_start = data.index[data["split"] == "test"][0]
 default_date = (test_start + pd.Timedelta(days=7)).date()
 
-col_a, col_b = st.columns(2)
-with col_a:
-    d = st.date_input(
-        "วันที่",
-        value=default_date,
-        min_value=data.index[WINDOW].date(),
-        max_value=data.index[-1].date(),
-    )
-with col_b:
-    hour = st.slider("ชั่วโมงที่ต้องการพยากรณ์ (0-23)", 0, 23, 20)
 
-target = pd.Timestamp(f"{d} {hour:02d}:00")
+# ---------------------------------------------------------------
+# ฟังก์ชันที่ใช้ร่วมกันทุกแท็บ
+# ---------------------------------------------------------------
+def predict_next(values):
+    """ทำนาย 1 ชั่วโมงถัดไป จากการใช้ไฟ 48 ชั่วโมงล่าสุด (หน่วย kW)"""
+    x = scaler.transform(np.asarray(values).reshape(-1, 1)).reshape(1, WINDOW, 1)
+    p = float(scaler.inverse_transform(model.predict(x, verbose=0))[0, 0])
+    return max(p, 0.0)
 
-if target not in data.index or data.index.get_loc(target) < WINDOW:
-    st.error("ไม่มีข้อมูลสำหรับวัน/เวลานี้ กรุณาเลือกใหม่")
-    st.stop()
 
-# บอกผู้ใช้ว่าช่วงเวลานี้อยู่ในชุดข้อมูลไหน
-split = data.loc[target, "split"]
-if split == "test":
-    st.success("✅ ช่วงเวลานี้อยู่ในชุดทดสอบ (Test Set) โมเดลไม่เคยเห็นข้อมูลนี้ตอนฝึก ผลเชื่อถือได้")
-else:
-    st.warning("⚠️ ช่วงเวลานี้อยู่ในชุดฝึกหรือชุดตรวจสอบ โมเดลเคยเห็นข้อมูลช่วงนี้แล้ว ผลอาจดูดีเกินจริง")
+def pick_time(key):
+    """ให้ผู้ใช้เลือกวันและชั่วโมง คืนค่าเป็น Timestamp (หรือ None ถ้าเลือกไม่ได้)"""
+    col_a, col_b = st.columns(2)
+    with col_a:
+        d = st.date_input(
+            "วันที่",
+            value=default_date,
+            min_value=data.index[WINDOW].date(),
+            max_value=data.index[-1].date(),
+            key=f"date_{key}",
+        )
+    with col_b:
+        hour = st.slider("ชั่วโมงที่ต้องการพยากรณ์ (0-23)", 0, 23, 20, key=f"hour_{key}")
 
-# เตรียมข้อมูล 48 ชั่วโมงก่อนหน้า แล้วให้โมเดลทำนาย
-idx = data.index.get_loc(target)
-history = power.iloc[idx - WINDOW: idx]
-x = scaler.transform(history.values.reshape(-1, 1)).reshape(1, WINDOW, 1)
-pred = float(scaler.inverse_transform(model.predict(x, verbose=0))[0, 0])
-pred = max(pred, 0.0)
+    target = pd.Timestamp(f"{d} {hour:02d}:00")
+    if target not in data.index or data.index.get_loc(target) < WINDOW:
+        st.error("ไม่มีข้อมูลสำหรับวัน/เวลานี้ กรุณาเลือกใหม่")
+        return None
+    return target
 
-actual = float(power.iloc[idx])
-naive = float(history.iloc[-1])
 
-# แสดงตัวเลขสรุป
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("LSTM พยากรณ์", f"{pred:.3f} kW")
-c2.metric("ค่าจริง", f"{actual:.3f} kW")
-c3.metric("ความคลาดเคลื่อนของ LSTM", f"{abs(pred - actual):.3f} kW")
-c4.metric("ความคลาดเคลื่อนของ Naive", f"{abs(naive - actual):.3f} kW",
-          help="Naive = ใช้ค่าของชั่วโมงก่อนหน้าเป็นค่าพยากรณ์")
+def show_split_notice(target):
+    """บอกผู้ใช้ว่าช่วงเวลานี้อยู่ในชุดข้อมูลไหน"""
+    if data.loc[target, "split"] == "test":
+        st.success("✅ ช่วงเวลานี้อยู่ในชุดทดสอบ (Test Set) โมเดลไม่เคยเห็นข้อมูลนี้ตอนฝึก ผลเชื่อถือได้")
+    else:
+        st.warning("⚠️ ช่วงเวลานี้อยู่ในชุดฝึกหรือชุดตรวจสอบ โมเดลเคยเห็นข้อมูลช่วงนี้แล้ว ผลอาจดูดีเกินจริง")
 
-# กราฟ
-fig, ax = plt.subplots(figsize=(11, 4))
-ax.plot(history.index, history.values, color="tab:blue", label="Last 48 hours (input)")
-ax.scatter([target], [actual], color="black", s=90, zorder=3, label="Actual")
-ax.scatter([target], [pred], color="red", marker="X", s=110, zorder=3, label="LSTM prediction")
-ax.scatter([target], [naive], color="orange", marker="s", s=70, zorder=3, label="Naive")
-ax.set_ylabel("Power (kW)")
-ax.set_title(f"Forecast for {target:%Y-%m-%d %H:%M}")
-ax.legend()
-fig.autofmt_xdate()
-st.pyplot(fig)
 
-st.caption("หน่วย kW คือกำลังไฟฟ้าเฉลี่ยในชั่วโมงนั้น (ชุดข้อมูล UCI Household Power Consumption)")
+# ---------------------------------------------------------------
+# แท็บที่ 1: พยากรณ์ชั่วโมงถัดไป
+# ---------------------------------------------------------------
+def tab_next_hour():
+    st.subheader("🔮 พยากรณ์ชั่วโมงถัดไป")
+    st.write("เลือกวันและเวลาที่ต้องการพยากรณ์ ระบบจะนำการใช้ไฟ 48 ชั่วโมงก่อนหน้ามาให้โมเดลทำนาย")
+
+    target = pick_time("1h")
+    if target is None:
+        return
+    show_split_notice(target)
+
+    idx = data.index.get_loc(target)
+    history = power.iloc[idx - WINDOW: idx]
+    pred = predict_next(history.values)
+    actual = float(power.iloc[idx])
+    naive = float(history.iloc[-1])
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("LSTM พยากรณ์", f"{pred:.3f} kW")
+    c2.metric("ค่าจริง", f"{actual:.3f} kW")
+    c3.metric("ความคลาดเคลื่อนของ LSTM", f"{abs(pred - actual):.3f} kW")
+    c4.metric("ความคลาดเคลื่อนของ Naive", f"{abs(naive - actual):.3f} kW",
+              help="Naive = ใช้ค่าของชั่วโมงก่อนหน้าเป็นค่าพยากรณ์")
+
+    fig, ax = plt.subplots(figsize=(11, 4))
+    ax.plot(history.index, history.values, color="tab:blue", label="Last 48 hours (input)")
+    ax.scatter([target], [actual], color="black", s=90, zorder=3, label="Actual")
+    ax.scatter([target], [pred], color="red", marker="X", s=110, zorder=3, label="LSTM prediction")
+    ax.scatter([target], [naive], color="orange", marker="s", s=70, zorder=3, label="Naive")
+    ax.set_ylabel("Power (kW)")
+    ax.set_title(f"Forecast for {target:%Y-%m-%d %H:%M}")
+    ax.legend()
+    fig.autofmt_xdate()
+    st.pyplot(fig)
+
+    st.caption("หน่วย kW คือกำลังไฟฟ้าเฉลี่ยในชั่วโมงนั้น (ชุดข้อมูล UCI Household Power Consumption)")
+
+
+# ---------------------------------------------------------------
+# แท็บที่ 2: พยากรณ์ล่วงหน้า 24 ชั่วโมง
+# ---------------------------------------------------------------
+def tab_24h():
+    st.subheader("📈 พยากรณ์ล่วงหน้า 24 ชั่วโมง")
+    st.write("ระบบจะพยากรณ์ต่อเนื่อง 24 ชั่วโมงนับจากชั่วโมงที่เลือก "
+             "โดยนำค่าที่โมเดลทำนายแล้วไปใช้เป็นข้อมูลนำเข้าของชั่วโมงถัดไป")
+    st.warning("⚠️ โมเดลนี้ถูกฝึกให้พยากรณ์ล่วงหน้า **1 ชั่วโมง** เท่านั้น "
+               "เมื่อพยากรณ์ไกลขึ้น ความคลาดเคลื่อนจะสะสมเพิ่มขึ้น "
+               "ผลที่ได้ควรใช้ดูแนวโน้มคร่าว ๆ ไม่ควรใช้ตัดสินใจที่ต้องการความแม่นยำสูง")
+
+    target = pick_time("24h")
+    if target is None:
+        return
+    show_split_notice(target)
+
+    idx = data.index.get_loc(target)
+    history = power.iloc[idx - WINDOW: idx]
+
+    # พยากรณ์ทีละชั่วโมง แล้วป้อนค่าที่ทายกลับเข้าไปเป็นข้อมูลนำเข้า
+    with st.spinner("กำลังพยากรณ์ 24 ชั่วโมง..."):
+        window = list(history.values)
+        preds = []
+        for _ in range(STEPS):
+            p = predict_next(window[-WINDOW:])
+            preds.append(p)
+            window.append(p)
+        preds = np.array(preds)
+
+    future_idx = pd.date_range(target, periods=STEPS, freq="h")
+
+    # ข้อมูลจริงที่มีให้เทียบ (อาจไม่ครบ 24 ชม. ถ้าใกล้สิ้นสุดข้อมูล)
+    avail = min(STEPS, len(data) - idx)
+    actual = power.iloc[idx: idx + avail]
+    yesterday = power.iloc[idx - 24: idx - 24 + avail]   # เวลาเดียวกันเมื่อวาน
+
+    if avail < STEPS:
+        st.info(f"ข้อมูลจริงมีเพียง {avail} ชั่วโมงสำหรับช่วงนี้ จึงเทียบผลเฉพาะ {avail} ชั่วโมงแรก")
+
+    mae_lstm = float(np.mean(np.abs(preds[:avail] - actual.values)))
+    mae_yest = float(np.mean(np.abs(yesterday.values - actual.values)))
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("MAE ของ LSTM", f"{mae_lstm:.3f} kW")
+    c2.metric("MAE ของ 'เวลาเดียวกันเมื่อวาน'", f"{mae_yest:.3f} kW",
+              help="Baseline แบบ Seasonal Naive: ใช้การใช้ไฟของเมื่อวานเวลาเดียวกันเป็นค่าพยากรณ์")
+    c3.metric("พลังงานรวมที่ LSTM พยากรณ์", f"{preds[:avail].sum():.1f} kWh")
+    c4.metric("พลังงานรวมจริง", f"{actual.values.sum():.1f} kWh")
+
+    fig, ax = plt.subplots(figsize=(11, 4.5))
+    ax.plot(history.index, history.values, color="tab:blue", label="Last 48 hours (input)")
+    ax.plot(actual.index, actual.values, color="black", linewidth=2, label="Actual")
+    ax.plot(future_idx, preds, color="red", marker="o", markersize=3, label="LSTM forecast (24h)")
+    ax.axvline(target, color="gray", linestyle="--", linewidth=1)
+    ax.set_ylabel("Power (kW)")
+    ax.set_title(f"24-hour forecast starting {target:%Y-%m-%d %H:%M}")
+    ax.legend()
+    fig.autofmt_xdate()
+    st.pyplot(fig)
+
+    with st.expander("ดูตารางค่าพยากรณ์รายชั่วโมง"):
+        table = pd.DataFrame({"เวลา": future_idx, "LSTM พยากรณ์ (kW)": preds.round(3)})
+        table["ค่าจริง (kW)"] = list(actual.values.round(3)) + [np.nan] * (STEPS - avail)
+        st.dataframe(table, hide_index=True, use_container_width=True)
+
+    st.caption("พลังงานรวม (kWh) คำนวณจากผลรวมของกำลังไฟฟ้าเฉลี่ยรายชั่วโมง (kW) ตลอดช่วงที่พยากรณ์")
+
+
+# ---------------------------------------------------------------
+# หน้าหลัก
+# ---------------------------------------------------------------
+st.title("⚡ ระบบพยากรณ์การใช้พลังงานไฟฟ้าในครัวเรือน")
+st.caption("โมเดล LSTM 2 ชั้น | ใช้ข้อมูลย้อนหลัง 48 ชั่วโมง | ชุดข้อมูล UCI Household Power Consumption")
+
+tab1, tab2 = st.tabs(["🔮 พยากรณ์ชั่วโมงถัดไป", "📈 พยากรณ์ล่วงหน้า 24 ชั่วโมง"])
+with tab1:
+    tab_next_hour()
+with tab2:
+    tab_24h()
