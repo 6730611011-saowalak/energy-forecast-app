@@ -181,13 +181,120 @@ def tab_24h():
 
 
 # ---------------------------------------------------------------
+# แท็บที่ 3: อัปโหลดข้อมูลของตัวเอง
+# ---------------------------------------------------------------
+def parse_uploaded(file):
+    """อ่านไฟล์ CSV แล้วคืนการใช้ไฟ 48 ชั่วโมงล่าสุด (kW) พร้อมชื่อคอลัมน์ที่ใช้"""
+    df = pd.read_csv(file)
+    numeric = df.select_dtypes(include="number")
+    if numeric.shape[1] == 0:
+        raise ValueError("ไม่พบคอลัมน์ที่เป็นตัวเลขในไฟล์")
+
+    col = numeric.columns[-1]   # ค่าเริ่มต้น: คอลัมน์ตัวเลขสุดท้าย
+    for name in ["power_kW", "Global_active_power", "power", "kW"]:
+        if name in numeric.columns:
+            col = name
+            break
+
+    series = numeric[col]
+    if series.isna().any():
+        raise ValueError(f"คอลัมน์ '{col}' มีค่าว่าง กรุณาเติมให้ครบก่อนอัปโหลด")
+    if len(series) < WINDOW:
+        raise ValueError(f"ต้องมีข้อมูลอย่างน้อย {WINDOW} แถว แต่ไฟล์นี้มี {len(series)} แถว")
+
+    values = series.values[-WINDOW:].astype(float)
+    if (values < 0).any():
+        raise ValueError("พบค่าติดลบ ซึ่งเป็นไปไม่ได้สำหรับกำลังไฟฟ้า")
+    return values, col
+
+
+def tab_upload():
+    st.subheader("📂 อัปโหลดข้อมูลของคุณเอง")
+    st.write("อัปโหลดไฟล์ CSV ที่มีการใช้ไฟฟ้า 48 ชั่วโมงล่าสุด แล้วให้โมเดลพยากรณ์ชั่วโมงถัดไป")
+
+    with st.expander("📋 รูปแบบไฟล์ที่ต้องใช้", expanded=True):
+        st.markdown(
+            f"""
+- ไฟล์ **.csv** ที่มีคอลัมน์ตัวเลขของการใช้ไฟฟ้า หน่วย **kW (ค่าเฉลี่ยรายชั่วโมง)**
+- เรียงข้อมูลจาก **เก่า → ใหม่** และมีอย่างน้อย **{WINDOW} แถว** (ระบบใช้ {WINDOW} แถวสุดท้าย)
+- ไม่มีค่าว่าง และไม่มีค่าติดลบ
+- ชื่อคอลัมน์ที่ระบบรู้จัก: `power_kW`, `Global_active_power`, `power`, `kW` (ถ้าไม่ตรง ระบบจะใช้คอลัมน์ตัวเลขคอลัมน์สุดท้าย)
+"""
+        )
+
+    # ไฟล์ตัวอย่างสำหรับดาวน์โหลด (48 ชั่วโมงก่อน 20:00 ของวันเริ่มต้น)
+    sample_target = pd.Timestamp(f"{default_date} 20:00")
+    sidx = data.index.get_loc(sample_target)
+    sample = pd.DataFrame({
+        "datetime": power.index[sidx - WINDOW: sidx],
+        "power_kW": power.values[sidx - WINDOW: sidx].round(3),
+    })
+    st.download_button(
+        "⬇️ ดาวน์โหลดไฟล์ตัวอย่าง (48 ชั่วโมง)",
+        data=sample.to_csv(index=False).encode("utf-8"),
+        file_name="sample_48h.csv",
+        mime="text/csv",
+    )
+
+    file = st.file_uploader("เลือกไฟล์ CSV", type=["csv"])
+    if file is None:
+        st.info("ลองดาวน์โหลดไฟล์ตัวอย่างด้านบน แล้วอัปโหลดกลับเข้ามาเพื่อดูการทำงาน")
+        return
+
+    try:
+        values, col = parse_uploaded(file)
+    except Exception as e:
+        st.error(f"อ่านไฟล์ไม่สำเร็จ: {e}")
+        return
+
+    st.success(f"อ่านไฟล์สำเร็จ ใช้คอลัมน์ '{col}' จำนวน {WINDOW} ชั่วโมงสุดท้าย")
+
+    train_max = float(scaler.data_max_[0])
+    if values.max() > train_max * 1.5:
+        st.warning(
+            f"⚠️ พบค่าสูงถึง {values.max():.2f} kW ซึ่งสูงกว่าที่โมเดลเคยเห็นตอนฝึกมาก "
+            f"(สูงสุดในชุดฝึก {train_max:.2f} kW) กรุณาตรวจว่าหน่วยเป็น kW ไม่ใช่ W "
+            "ผลพยากรณ์อาจไม่น่าเชื่อถือ"
+        )
+
+    pred = predict_next(values)
+    last = float(values[-1])
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("ใช้ไฟชั่วโมงล่าสุดในไฟล์", f"{last:.3f} kW")
+    c2.metric("LSTM พยากรณ์ชั่วโมงถัดไป", f"{pred:.3f} kW", delta=f"{pred - last:+.3f} kW")
+    c3.metric("ค่าเฉลี่ย 48 ชั่วโมง", f"{values.mean():.3f} kW")
+
+    fig, ax = plt.subplots(figsize=(11, 4))
+    ax.plot(range(-WINDOW, 0), values, color="tab:blue", label="Uploaded data (48 hours)")
+    ax.scatter([0], [pred], color="red", marker="X", s=110, zorder=3, label="LSTM prediction (next hour)")
+    ax.set_xlabel("Hours relative to forecast (0 = next hour)")
+    ax.set_ylabel("Power (kW)")
+    ax.set_title("Forecast from uploaded data")
+    ax.legend()
+    st.pyplot(fig)
+
+    st.caption(
+        "⚠️ โมเดลถูกฝึกจากข้อมูลบ้านหลังเดียวในประเทศฝรั่งเศส ผลกับบ้านที่มีพฤติกรรมหรือสภาพอากาศต่างกัน "
+        "(เช่น ประเทศไทยที่ใช้เครื่องปรับอากาศเป็นหลัก) อาจไม่แม่นยำ "
+        "โค้ดของแอปนี้ไม่ได้บันทึกไฟล์ที่อัปโหลด แต่ไม่ควรอัปโหลดข้อมูลที่เป็นความลับ"
+    )
+
+
+# ---------------------------------------------------------------
 # หน้าหลัก
 # ---------------------------------------------------------------
 st.title("⚡ ระบบพยากรณ์การใช้พลังงานไฟฟ้าในครัวเรือน")
 st.caption("โมเดล LSTM 2 ชั้น | ใช้ข้อมูลย้อนหลัง 48 ชั่วโมง | ชุดข้อมูล UCI Household Power Consumption")
 
-tab1, tab2 = st.tabs(["🔮 พยากรณ์ชั่วโมงถัดไป", "📈 พยากรณ์ล่วงหน้า 24 ชั่วโมง"])
+tab1, tab2, tab3 = st.tabs([
+    "🔮 พยากรณ์ชั่วโมงถัดไป",
+    "📈 พยากรณ์ล่วงหน้า 24 ชั่วโมง",
+    "📂 อัปโหลดข้อมูลของคุณ",
+])
 with tab1:
     tab_next_hour()
 with tab2:
     tab_24h()
+with tab3:
+    tab_upload()
